@@ -1,0 +1,133 @@
+name: Deploy Bluent v3 preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Deploy even when the source commit has not changed
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '*/5 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bluent-v3-pages
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check bluent-v3 source
+    runs-on: ubuntu-latest
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+      changed: ${{ steps.compare.outputs.changed }}
+    steps:
+      - name: Resolve latest bluent-v3 commit
+        id: source
+        shell: bash
+        run: |
+          sha="$(git ls-remote https://github.com/vrassouli/Bluent.git refs/heads/bluent-v3 | cut -f1)"
+          if [[ -z "$sha" ]]; then
+            echo "Could not resolve vrassouli/Bluent:bluent-v3" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Source commit: $sha"
+
+      - name: Compare with deployed commit
+        id: compare
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          deployed_sha="$(curl --fail --silent --show-error https://vrassouli.github.io/Bluent-V3-Demo/bluent-v3.sha 2>/dev/null || true)"
+          if [[ "$FORCE" == "true" || "$deployed_sha" != "$SOURCE_SHA" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Deployment required (${deployed_sha:-no deployment marker} -> $SOURCE_SHA)."
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Preview is already current at $SOURCE_SHA."
+          fi
+
+  build:
+    name: Build and upload Pages artifact
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Checkout exact Bluent v3 source commit
+        uses: actions/checkout@v4
+        with:
+          repository: vrassouli/Bluent
+          ref: ${{ needs.check.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore solution
+        run: dotnet restore source/Bluent.sln
+
+      - name: Publish Blazor WebAssembly demo
+        run: dotnet publish source/src/Bluent.UI.Demo/Bluent.UI.Demo.csproj --configuration Release --no-restore --output published
+
+      - name: Configure GitHub Pages base paths and SPA fallback
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path("published/wwwroot")
+          index = root / "index.html"
+          html = index.read_text(encoding="utf-8")
+          old_base = '<base href="/Bluent/" />'
+          if html.count(old_base) != 1:
+              raise SystemExit(f"Expected exactly one {old_base!r} in {index}")
+          index.write_text(html.replace(old_base, '<base href="/Bluent-V3-Demo/" />'), encoding="utf-8")
+
+          service_worker = root / "service-worker.js"
+          worker = service_worker.read_text(encoding="utf-8")
+          old_worker_base = 'const base = "/";'
+          if worker.count(old_worker_base) != 1:
+              raise SystemExit(f"Expected exactly one {old_worker_base!r} in {service_worker}")
+          service_worker.write_text(worker.replace(old_worker_base, 'const base = "/Bluent-V3-Demo/";'), encoding="utf-8")
+
+          (root / "bluent-v3.sha").write_text("${{ needs.check.outputs.source_sha }}\n", encoding="utf-8")
+          (root / "404.html").write_text(index.read_text(encoding="utf-8"), encoding="utf-8")
+          PY
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: published/wwwroot
+
+  deploy:
+    name: Deploy preview to GitHub Pages
+    needs: [check, build]
+    if: needs.check.outputs.changed == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Deploy Pages artifact
+        id: deployment
+        uses: actions/deploy-pages@v4
